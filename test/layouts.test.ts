@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Index } from "../src/index.ts";
 import { isLive, localReadable, isRemote } from "../src/snapshot.ts";
+import { parseWslUnc, toWslMountPath } from "../src/sources/wsl.ts";
 
 let root: string;
 let claudeDir: string;
@@ -44,6 +45,20 @@ function makeV2Db(path: string) {
   ins.run("c", "ses_v2", "idle", 3, 1200, 1200, JSON.stringify({}));
   db.close();
 }
+
+describe("WSL paths", () => {
+  test("UNC path maps to distro and Linux path", () => {
+    expect(parseWslUnc("\\\\wsl.localhost\\Debian\\home\\mateo\\.local\\share\\opencode\\opencode.db")).toEqual({
+      distro: "Debian",
+      path: "/home/mateo/.local/share/opencode/opencode.db",
+    });
+    expect(parseWslUnc("\\\\wsl$\\Ubuntu\\srv\\x.db").path).toBe("/srv/x.db");
+  });
+
+  test("Windows path maps to /mnt drive path", () => {
+    expect(toWslMountPath("C:\\Users\\cerri\\convbridge\\src\\a.py")).toBe("/mnt/c/Users/cerri/convbridge/src/a.py");
+  });
+});
 
 describe("concurrency and live databases", () => {
   test("two processes syncing the same index.db at once both succeed", async () => {

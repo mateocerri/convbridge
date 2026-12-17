@@ -10,8 +10,11 @@ import {
   openOpencode,
   opencodeMessagesAfter,
   type OpencodeDb,
+  type OpencodeSession,
 } from "./sources/opencode.ts";
-import { isLive, localReadable } from "./snapshot.ts";
+import { isLive, isRemote, localReadable } from "./snapshot.ts";
+import { wslSessions, wslTurns } from "./sources/opencode-wsl.ts";
+import { parseWslUnc } from "./sources/wsl.ts";
 
 /** Wait for another process's write lock on index.db instead of failing with SQLITE_BUSY. */
 const BUSY_MS = 60_000;
@@ -129,6 +132,10 @@ export class Index {
 
   private syncOpencode(report: SyncReport): void {
     for (const path of this.paths.opencodeDbs) {
+      if (isRemote(path)) {
+        this.syncWslOpencode(path, report);
+        continue;
+      }
       if (isLive(path)) {
         const msg = `${path}: en uso por otro proceso (hay -shm/-wal); leído en solo lectura, sin copia`;
         report.warnings.push(msg);
@@ -155,6 +162,54 @@ export class Index {
       } finally {
         src.db.close();
       }
+    }
+  }
+
+  /**
+   * opencode in a WSL distro: the database is read by a script running inside the distro
+   * (see sources/opencode-wsl.ts). Two round trips: session list, then turns for the
+   * sessions that changed.
+   */
+  private syncWslOpencode(path: string, report: SyncReport): void {
+    if (!existsSync(path)) return;
+    let loc;
+    let sessions: OpencodeSession[];
+    try {
+      loc = parseWslUnc(path);
+      sessions = wslSessions(loc);
+    } catch (e) {
+      report.errors.push(`${path}: ${(e as Error).message}`);
+      return;
+    }
+    const getSession = this.db.query(
+      "select updated, last_seq from sessions where source = 'opencode' and id = ?",
+    );
+    const changed = new Map<string, { s: OpencodeSession; last: number }>();
+    for (const s of sessions) {
+      const existing = getSession.get(s.id) as { updated: number; last_seq: number } | null;
+      if (existing && existing.updated >= s.updated) continue;
+      changed.set(s.id, { s, last: existing?.last_seq ?? 0 });
+    }
+    if (changed.size === 0) return;
+
+    let result;
+    try {
+      result = wslTurns(loc, Object.fromEntries([...changed].map(([id, c]) => [id, c.last])));
+    } catch (e) {
+      report.errors.push(`${path}: ${(e as Error).message}`);
+      return;
+    }
+    for (const [id, { s, last }] of changed) {
+      const { turns, lastSeq } = result[id];
+      this.upsertSession("opencode", id, {
+        title: s.title,
+        cwd: s.cwd,
+        started: s.started,
+        updated: s.updated,
+        lastSeq: Math.max(lastSeq, last),
+      });
+      report.opencodeTurns += this.addTurns("opencode", id, turns);
+      report.opencodeSessions += 1;
     }
   }
 
